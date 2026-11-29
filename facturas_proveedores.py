@@ -1436,22 +1436,8 @@ def guardar_factura_bd(empresa_id, proveedor_id, datos_factura, ruta_pdf, pdf_ha
             fecha_obj = datetime.now()
             fecha_emision = fecha_obj.strftime('%Y-%m-%d')
 
-        # Si la fecha de emisión no es del mes en curso, ajustar al primer día del mes actual
-        # Solo para subidas manuales y escaneos (no para batch recurrentes)
-        ahora = datetime.now()
-        if usuario != 'sistema_recurrente' and (fecha_obj.year != ahora.year or fecha_obj.month != ahora.month):
-            fecha_emision_original = fecha_emision
-            fecha_emision = ahora.strftime('%Y-%m-') + fecha_obj.strftime('%d')
-            # Validar que el día existe en el mes actual
-            try:
-                fecha_obj = datetime.strptime(fecha_emision, '%Y-%m-%d')
-            except ValueError:
-                # Si el día no existe (ej: 31 en un mes de 30), usar último día del mes
-                import calendar
-                ultimo_dia = calendar.monthrange(ahora.year, ahora.month)[1]
-                fecha_emision = ahora.strftime(f'%Y-%m-{ultimo_dia:02d}')
-                fecha_obj = datetime.strptime(fecha_emision, '%Y-%m-%d')
-            logger.info(f"Fecha emisión ajustada al mes en curso: {fecha_emision_original} → {fecha_emision}")
+        # La fecha de emisión real de la factura se respeta siempre.
+        # (Años absurdos los corrige la capa OCR en factura_ocr.py)
 
         mes = fecha_obj.month
         año = fecha_obj.year
