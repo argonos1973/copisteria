@@ -12,7 +12,7 @@ from auth_middleware import login_required
 logger = get_logger(__name__)
 
 # Fecha efectiva para facturas: si está cobrada, usar fechaCobro; si no, usar fecha de emisión
-FECHA_EFECTIVA_FACTURA = 'fecha'
+FECHA_EFECTIVA_FACTURA = "CASE WHEN estado = 'C' AND fechaCobro IS NOT NULL AND fechaCobro != '' THEN fechaCobro ELSE fecha END"
 FECHA_EFECTIVA_COBRADA = "COALESCE(NULLIF(fechaCobro, ''), fecha)"
 
 # Crear Blueprint para las rutas del dashboard
@@ -63,10 +63,10 @@ def estadisticas_gastos():
             logger.info(f"[DASHBOARD] Total Tickets Año {año}: {total_tickets_anio}")
             
             # Facturas - año completo
-            cur.execute("""
+            cur.execute(f"""
                 SELECT COALESCE(SUM(total), 0) 
                 FROM factura 
-                WHERE estado = 'C' AND substr(fecha, 1, 4) = ?
+                WHERE estado = 'C' AND substr({FECHA_EFECTIVA_COBRADA}, 1, 4) = ?
             """, (str(año),))
             res_facturas = cur.fetchone()
             total_facturas_anio = res_facturas[0] if res_facturas else 0
@@ -95,10 +95,10 @@ def estadisticas_gastos():
             """, (str(mes).zfill(2), str(año)))
             tickets_mes = cur.fetchone()[0] or 0
             
-            cur.execute("""
+            cur.execute(f"""
                 SELECT COALESCE(SUM(total), 0) 
                 FROM factura 
-                WHERE estado = 'C' AND strftime('%m', fecha) = ? AND strftime('%Y', fecha) = ?
+                WHERE estado = 'C' AND strftime('%m', {FECHA_EFECTIVA_COBRADA}) = ? AND strftime('%Y', {FECHA_EFECTIVA_COBRADA}) = ?
             """, (str(mes).zfill(2), str(año)))
             facturas_mes = cur.fetchone()[0] or 0
             
@@ -373,13 +373,13 @@ def ventas_total_mes():
         cursor = conn.cursor()
 
         def obtener_totales(tabla):
-            # Mismo criterio que /api/exportar: fecha de emisión y todos los estados
-            # (las anuladas se compensan con sus rectificativas en el propio mes)
+            # Facturas imputadas al mes de cobro; tickets se cobran al emitirse
+            fecha_expr = FECHA_EFECTIVA_COBRADA if tabla == 'factura' else 'fecha'
             cursor.execute(
                 f"""
-                SELECT strftime('%m', fecha) as mes, COALESCE(SUM(total),0) as total
+                SELECT strftime('%m', {fecha_expr}) as mes, COALESCE(SUM(total),0) as total
                 FROM {tabla}
-                WHERE strftime('%Y', fecha) = ?
+                WHERE strftime('%Y', {fecha_expr}) = ?
                 GROUP BY mes
                 """,
                 (str(año),)
@@ -619,11 +619,12 @@ def ventas_cantidad_mes():
         cursor = conn.cursor()
 
         def obtener_cantidades(tabla):
+            fecha_expr = FECHA_EFECTIVA_COBRADA if tabla == 'factura' else 'fecha'
             cursor.execute(
                 f"""
-                SELECT strftime('%m', fecha) as mes, COUNT(*) as cantidad
+                SELECT strftime('%m', {fecha_expr}) as mes, COUNT(*) as cantidad
                 FROM {tabla}
-                WHERE estado = 'C' AND strftime('%Y', fecha) = ?
+                WHERE estado = 'C' AND strftime('%Y', {fecha_expr}) = ?
                 GROUP BY mes
                 """,
                 (str(año),)
@@ -1061,8 +1062,8 @@ def top_clientes_ventas():
                 SELECT 
                     c.idContacto as cliente_id,
                     c.razonsocial as cliente_nombre,
-                    COALESCE(SUM(CASE WHEN strftime('%Y', f.fecha) = ? THEN f.total ELSE 0 END), 0) as total_actual,
-                    COALESCE(SUM(CASE WHEN strftime('%Y', f.fecha) = ? THEN f.total ELSE 0 END), 0) as total_anterior
+                    COALESCE(SUM(CASE WHEN strftime('%Y', COALESCE(NULLIF(f.fechaCobro, ''), f.fecha)) = ? THEN f.total ELSE 0 END), 0) as total_actual,
+                    COALESCE(SUM(CASE WHEN strftime('%Y', COALESCE(NULLIF(f.fechaCobro, ''), f.fecha)) = ? THEN f.total ELSE 0 END), 0) as total_anterior
                 FROM contactos c
                 INNER JOIN factura f ON c.idContacto = f.idContacto AND f.estado = 'C'
                 GROUP BY c.idContacto, c.razonsocial
@@ -1095,10 +1096,10 @@ def top_clientes_ventas():
                 SELECT 
                     p.id as producto_id,
                     p.nombre as producto_nombre,
-                    COALESCE(SUM(CASE WHEN strftime('%Y', f.fecha) = ? THEN df.cantidad ELSE 0 END), 0) as cantidad_actual,
-                    COALESCE(SUM(CASE WHEN strftime('%Y', f.fecha) = ? THEN df.total ELSE 0 END), 0) as total_actual,
-                    COALESCE(SUM(CASE WHEN strftime('%Y', f.fecha) = ? THEN df.cantidad ELSE 0 END), 0) as cantidad_anterior,
-                    COALESCE(SUM(CASE WHEN strftime('%Y', f.fecha) = ? THEN df.total ELSE 0 END), 0) as total_anterior
+                    COALESCE(SUM(CASE WHEN strftime('%Y', COALESCE(NULLIF(f.fechaCobro, ''), f.fecha)) = ? THEN df.cantidad ELSE 0 END), 0) as cantidad_actual,
+                    COALESCE(SUM(CASE WHEN strftime('%Y', COALESCE(NULLIF(f.fechaCobro, ''), f.fecha)) = ? THEN df.total ELSE 0 END), 0) as total_actual,
+                    COALESCE(SUM(CASE WHEN strftime('%Y', COALESCE(NULLIF(f.fechaCobro, ''), f.fecha)) = ? THEN df.cantidad ELSE 0 END), 0) as cantidad_anterior,
+                    COALESCE(SUM(CASE WHEN strftime('%Y', COALESCE(NULLIF(f.fechaCobro, ''), f.fecha)) = ? THEN df.total ELSE 0 END), 0) as total_anterior
                 FROM productos p
                 LEFT JOIN detalle_factura df ON p.id = df.productoId
                 LEFT JOIN factura f ON df.id_factura = f.id AND f.estado = 'C'
@@ -1213,13 +1214,13 @@ def ventas_producto_mes():
                        SUM(cantidad) AS cantidad,
                        SUM(euros)    AS euros
                 FROM (
-                    SELECT strftime('%m', f.fecha) AS mes,
+                    SELECT strftime('%m', COALESCE(NULLIF(f.fechaCobro, ''), f.fecha)) AS mes,
                            SUM(df.cantidad) AS cantidad,
                            SUM(df.total)    AS euros
                     FROM detalle_factura df
                     JOIN factura f ON f.id = df.id_factura AND f.estado = 'C'
                     WHERE TRIM(UPPER(df.concepto)) = ?
-                      AND strftime('%Y', f.fecha) = ?
+                      AND strftime('%Y', COALESCE(NULLIF(f.fechaCobro, ''), f.fecha)) = ?
                     GROUP BY mes
                     UNION ALL
                     SELECT strftime('%m', t.fecha) AS mes,
@@ -1328,13 +1329,13 @@ def top_productos_ventas():
                 GROUP BY TRIM(dt.concepto), strftime('%Y', t.fecha)
                 UNION ALL
                 SELECT TRIM(df.concepto) as producto_nombre,
-                       strftime('%Y', f.fecha) as anio,
+                       strftime('%Y', COALESCE(NULLIF(f.fechaCobro, ''), f.fecha)) as anio,
                        SUM(df.cantidad) as cantidad,
                        SUM(df.total) as total
                 FROM detalle_factura df
                 JOIN factura f ON df.id_factura = f.id AND f.estado = 'C'
-                WHERE strftime('%Y', f.fecha) IN (?, ?)
-                GROUP BY TRIM(df.concepto), strftime('%Y', f.fecha)
+                WHERE strftime('%Y', COALESCE(NULLIF(f.fechaCobro, ''), f.fecha)) IN (?, ?)
+                GROUP BY TRIM(df.concepto), strftime('%Y', COALESCE(NULLIF(f.fechaCobro, ''), f.fecha))
             )
             SELECT 
                 UPPER(MAX(producto_nombre)) as producto_nombre,
