@@ -3,6 +3,7 @@ from datetime import datetime
 import sqlite3
 from db_utils import get_db_connection
 from logger_config import get_estadisticas_logger
+from services.common_services import cortes_prevision_anual, prevision_cierre_anual
 
 logger = get_estadisticas_logger()
 
@@ -62,6 +63,22 @@ def _calcular_media_mensual_sin_puntuales(conn, anio, mes=None, gasto_empresa_fi
     return media_mensual, total_sin_puntuales, num_meses
 
 
+def _historico_cierre(cursor, tabla, corte_anterior, gasto_empresa_filter='', gasto_empresa_params=()):
+    fecha = {'tickets': 'fecha', 'factura': FECHA_EFECTIVA_COBRADA, 'facturas_proveedores': 'fecha_emision'}[tabla]
+    if tabla == 'facturas_proveedores':
+        filtro = f' AND año = ?{gasto_empresa_filter}'
+        parametros = (corte_anterior.year, *gasto_empresa_params)
+    else:
+        filtro, parametros = " AND estado = 'C'", ()
+    cursor.execute(f'''
+        SELECT COALESCE(SUM(CASE WHEN substr({fecha}, 1, 10) <= ? THEN total END), 0) AS acumulado,
+               COALESCE(SUM(total), 0) AS total_anterior, COUNT(*) AS cantidad_anterior
+        FROM {tabla} WHERE substr({fecha}, 1, 10) BETWEEN ? AND ?{filtro}
+    ''', (corte_anterior.isoformat(), corte_anterior.replace(month=1, day=1).isoformat(),
+          corte_anterior.replace(month=12, day=31).isoformat(), *parametros))
+    return cursor.fetchone()
+
+
 @estadisticas_gastos_bp.route('/api/gastos/estadisticas', methods=['GET'])
 def obtener_estadisticas_gastos():
     """
@@ -69,8 +86,12 @@ def obtener_estadisticas_gastos():
     Similar a las estadísticas de ventas pero para gastos (importe negativo)
     """
     try:
-        anio = request.args.get('anio', datetime.now().year, type=int)
-        mes = request.args.get('mes', datetime.now().month, type=int)
+        hoy = datetime.now().date()
+        anio = request.args.get('anio', hoy.year, type=int)
+        mes = request.args.get('mes', hoy.month, type=int)
+        if not 1 <= mes <= 12 or not 2 <= anio <= 9999:
+            return jsonify({'error': 'Año o mes no válido'}), 400
+        corte, corte_anterior = cortes_prevision_anual(anio, mes, hoy)
 
         gasto_empresa_param = request.args.get('gasto_empresa', '1')
         gasto_empresa_filter = ''
@@ -82,15 +103,15 @@ def obtener_estadisticas_gastos():
         with get_db_connection() as conn:
             cursor = conn.cursor()
             
-            # Gastos totales del año actual (año completo)
+            # Gastos del año seleccionado: importe hasta el corte y cantidad del año completo
             # AHORA USA facturas_proveedores en lugar de gastos
             cursor.execute(f'''
                 SELECT
-                    COALESCE(SUM(total), 0) as total_gastos_anio,
+                    COALESCE(SUM(CASE WHEN substr(fecha_emision, 1, 10) BETWEEN ? AND ? THEN total END), 0) as total_gastos_anio,
                     COUNT(*) as cantidad_gastos_anio
                 FROM facturas_proveedores
                 WHERE año = ?{gasto_empresa_filter}
-            ''', (anio, *gasto_empresa_params))
+            ''', (corte.replace(month=1, day=1).isoformat(), corte.isoformat(), anio, *gasto_empresa_params))
     
             datos_anio = cursor.fetchone()
             total_gastos_anio = float(datos_anio['total_gastos_anio'] or 0)
@@ -152,15 +173,10 @@ def obtener_estadisticas_gastos():
             total_gastos_mes = float(datos_mes['total_gastos_mes'] or 0)
             cantidad_gastos_mes = int(datos_mes['cantidad_gastos_mes'] or 0)
     
-            # Gastos del año anterior HASTA el mismo mes (para comparación justa)
-            cursor.execute(f'''
-                SELECT COALESCE(SUM(total), 0) as total_gastos_anio_anterior
-                FROM facturas_proveedores
-                WHERE año = ?
-                AND CAST(substr(fecha_emision, 6, 2) AS INTEGER) <= ?{gasto_empresa_filter}
-            ''', (anio_anterior, mes, *gasto_empresa_params))
-    
-            total_gastos_anio_anterior = float(cursor.fetchone()['total_gastos_anio_anterior'] or 0)
+            # Gastos del año anterior completo y hasta el corte comparable
+            datos_anterior = _historico_cierre(cursor, 'facturas_proveedores', corte_anterior,
+                                               gasto_empresa_filter, gasto_empresa_params)
+            total_gastos_anio_anterior = float(datos_anterior['acumulado'])
 
             # Gastos del mismo TRIMESTRE del año anterior
             cursor.execute(f'''
@@ -176,8 +192,10 @@ def obtener_estadisticas_gastos():
             media_mensual, total_gastos_sin_puntuales, meses_transcurridos = _calcular_media_mensual_sin_puntuales(conn, anio, mes, gasto_empresa_filter, gasto_empresa_params)
             
             # Previsión de gastos hasta fin de año
-            meses_restantes = 12 - mes
-            prevision_gastos = total_gastos_anio + (media_mensual * meses_restantes)
+            prevision_gastos = prevision_cierre_anual(
+                total_gastos_anio, datos_anterior['total_anterior'], total_gastos_anio_anterior,
+                datos_anterior['cantidad_anterior'], corte, hoy
+            )
             
             # Calcular porcentajes
             pct_anio = ((total_gastos_anio - total_gastos_anio_anterior) / total_gastos_anio_anterior * 100) if total_gastos_anio_anterior > 0 else 0
@@ -187,6 +205,8 @@ def obtener_estadisticas_gastos():
         return jsonify({
             'anio': anio,
             'mes': mes,
+            'fecha_corte': corte.isoformat(),
+            'fecha_corte_anterior': corte_anterior.isoformat(),
             'total_gastos_anio': total_gastos_anio,
             'cantidad_gastos_anio': cantidad_gastos_anio,
             'total_gastos_mes': total_gastos_mes,
@@ -1058,8 +1078,13 @@ def generar_informe_situacion():
     Genera un informe completo de situación financiera analizando ventas y gastos
     """
     try:
-        anio = request.args.get('anio', datetime.now().year, type=int)
-        mes = request.args.get('mes', datetime.now().month, type=int)
+        hoy = datetime.now().date()
+        anio = request.args.get('anio', hoy.year, type=int)
+        mes = request.args.get('mes', hoy.month, type=int)
+        if not 1 <= mes <= 12 or not 2 <= anio <= 9999:
+            return jsonify({'error': 'Año o mes no válido'}), 400
+        corte, corte_anterior = cortes_prevision_anual(anio, mes, hoy)
+        inicio, fin = corte.replace(month=1, day=1).isoformat(), corte.isoformat()
 
         gasto_empresa_param = request.args.get('gasto_empresa', '1')
         gasto_empresa_filter = ''
@@ -1073,7 +1098,7 @@ def generar_informe_situacion():
             
             # ===== DATOS DE VENTAS =====
             # Total ventas del año hasta el mes actual (FACTURAS + TICKETS)
-            mes_str = str(mes).zfill(2)
+            inicio_mes = corte.replace(day=1).isoformat()
             
             # Facturas del año (solo cobradas)
             cursor.execute(f'''
@@ -1081,10 +1106,8 @@ def generar_informe_situacion():
                     COALESCE(SUM(total), 0) as total_ventas,
                     COUNT(*) as num_facturas
                 FROM factura
-                WHERE CAST(substr({FECHA_EFECTIVA_COBRADA}, 1, 4) AS INTEGER) = ?
-                AND CAST(substr({FECHA_EFECTIVA_COBRADA}, 6, 2) AS INTEGER) <= ?
-                AND estado = 'C'
-            ''', (anio, mes))
+                WHERE substr({FECHA_EFECTIVA_COBRADA}, 1, 10) BETWEEN ? AND ? AND estado = 'C'
+            ''', (inicio, fin))
             facturas_anio = cursor.fetchone()
             total_facturas = float(facturas_anio['total_ventas'] or 0)
             num_facturas = int(facturas_anio['num_facturas'] or 0)
@@ -1095,10 +1118,8 @@ def generar_informe_situacion():
                     COALESCE(SUM(total), 0) as total_ventas,
                     COUNT(*) as num_tickets
                 FROM tickets
-                WHERE CAST(substr(fecha, 1, 4) AS INTEGER) = ?
-                AND CAST(substr(fecha, 6, 2) AS INTEGER) <= ?
-                AND estado = 'C'
-            ''', (anio, mes))
+                WHERE substr(fecha, 1, 10) BETWEEN ? AND ? AND estado = 'C'
+            ''', (inicio, fin))
             tickets_anio = cursor.fetchone()
             total_tickets = float(tickets_anio['total_ventas'] or 0)
             num_tickets = int(tickets_anio['num_tickets'] or 0)
@@ -1128,34 +1149,30 @@ def generar_informe_situacion():
             cursor.execute(f'''
                 SELECT COALESCE(SUM(total), 0) as total_mes
                 FROM factura
-                WHERE substr({FECHA_EFECTIVA_COBRADA}, 1, 4) = ?
-                AND substr({FECHA_EFECTIVA_COBRADA}, 6, 2) = ?
-                AND estado = 'C'
-            ''', (str(anio), mes_str))
+                WHERE substr({FECHA_EFECTIVA_COBRADA}, 1, 10) BETWEEN ? AND ? AND estado = 'C'
+            ''', (inicio_mes, fin))
             facturas_mes = float(cursor.fetchone()['total_mes'] or 0)
             
             # Ventas del mes actual (tickets cobrados) - usar total para consistencia
             cursor.execute('''
                 SELECT COALESCE(SUM(total), 0) as total_mes
                 FROM tickets
-                WHERE substr(fecha, 1, 4) = ?
-                AND substr(fecha, 6, 2) = ?
-                AND estado = 'C'
-            ''', (str(anio), mes_str))
+                WHERE substr(fecha, 1, 10) BETWEEN ? AND ? AND estado = 'C'
+            ''', (inicio_mes, fin))
             tickets_mes = float(cursor.fetchone()['total_mes'] or 0)
             
             # Total mes (facturas + tickets)
             ventas_mes = facturas_mes + tickets_mes
             
             # ===== DATOS DE GASTOS (desde facturas_proveedores) =====
-            # Total gastos del año completo
+            # Total gastos del año hasta la fecha de corte
             cursor.execute(f'''
                 SELECT
                     COALESCE(SUM(total), 0) as total_gastos,
                     COUNT(*) as num_gastos
                 FROM facturas_proveedores
-                WHERE año = ?{gasto_empresa_filter}
-            ''', (anio, *gasto_empresa_params))
+                WHERE año = ? AND substr(fecha_emision, 1, 10) BETWEEN ? AND ?{gasto_empresa_filter}
+            ''', (anio, inicio, fin, *gasto_empresa_params))
             gastos_anio = cursor.fetchone()
             total_gastos = float(gastos_anio['total_gastos'] or 0)
             num_gastos = int(gastos_anio['num_gastos'] or 0)
@@ -1165,8 +1182,8 @@ def generar_informe_situacion():
                 SELECT COALESCE(SUM(total), 0) as total_mes
                 FROM facturas_proveedores
                 WHERE año = ?
-                AND substr(fecha_emision, 6, 2) = ?{gasto_empresa_filter}
-            ''', (anio, mes_str, *gasto_empresa_params))
+                AND substr(fecha_emision, 1, 10) BETWEEN ? AND ?{gasto_empresa_filter}
+            ''', (anio, inicio_mes, fin, *gasto_empresa_params))
             gastos_mes = float(cursor.fetchone()['total_mes'] or 0)
             
             # ===== ANÁLISIS Y MÉTRICAS =====
@@ -1186,10 +1203,17 @@ def generar_informe_situacion():
             media_balance_mensual = balance_anio / mes if mes > 0 else 0
             
             # Proyecciones para fin de año - usar fórmula dashboard
-            meses_restantes = 12 - mes
-            proyeccion_ventas = total_ventas + (media_ventas_mensual * meses_restantes)
-            proyeccion_gastos = total_gastos + (media_gastos_mensual * meses_restantes)
-            proyeccion_balance = proyeccion_ventas - proyeccion_gastos
+            historico_ventas = [_historico_cierre(cursor, tabla, corte_anterior) for tabla in ('tickets', 'factura')]
+            proyeccion_ventas = prevision_cierre_anual(
+                total_ventas, sum(r['total_anterior'] for r in historico_ventas),
+                sum(r['acumulado'] for r in historico_ventas), sum(r['cantidad_anterior'] for r in historico_ventas), corte, hoy
+            )
+            historico_gastos = _historico_cierre(cursor, 'facturas_proveedores', corte_anterior, gasto_empresa_filter, gasto_empresa_params)
+            proyeccion_gastos = prevision_cierre_anual(
+                total_gastos, historico_gastos['total_anterior'], historico_gastos['acumulado'],
+                historico_gastos['cantidad_anterior'], corte, hoy
+            )
+            proyeccion_balance = None if None in (proyeccion_ventas, proyeccion_gastos) else round(proyeccion_ventas - proyeccion_gastos, 2)
             
             # Top 10 gastos por proveedor (desde facturas_proveedores) - año completo
             cursor.execute(f'''
@@ -1199,11 +1223,11 @@ def generar_informe_situacion():
                     COUNT(*) as cantidad
                 FROM facturas_proveedores fp
                 LEFT JOIN proveedores p ON fp.proveedor_id = p.id
-                WHERE fp.año = ?{gasto_empresa_filter}
+                WHERE fp.año = ? AND substr(fp.fecha_emision, 1, 10) BETWEEN ? AND ?{gasto_empresa_filter}
                 GROUP BY nombre_gasto
                 ORDER BY total DESC
                 LIMIT 10
-            ''', (anio, *gasto_empresa_params))
+            ''', (anio, inicio, fin, *gasto_empresa_params))
             
             top_categorias_gastos = []
             for row in cursor.fetchall():
@@ -1268,10 +1292,11 @@ def generar_informe_situacion():
                 'ratio_gastos_ventas': round(ratio_gastos_ventas, 2)
             },
             'proyecciones': {
-                'ventas': round(proyeccion_ventas, 2),
-                'gastos': round(proyeccion_gastos, 2),
-                'balance': round(proyeccion_balance, 2),
-                'margen_proyectado': round((proyeccion_balance / proyeccion_ventas * 100) if proyeccion_ventas > 0 else 0, 2)
+                'fecha_corte': corte.isoformat(),
+                'ventas': proyeccion_ventas,
+                'gastos': proyeccion_gastos,
+                'balance': proyeccion_balance,
+                'margen_proyectado': round(proyeccion_balance / proyeccion_ventas * 100, 2) if proyeccion_balance is not None and proyeccion_ventas > 0 else None
             },
             'estado': {
                 'clasificacion': estado,

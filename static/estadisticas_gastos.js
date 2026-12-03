@@ -116,13 +116,7 @@ async function cargarEstadisticasGastos() {
             'gastos-total-mes': formatearImporte(data.total_gastos_mes),
             'gastos-pct-mes': formatearPorcentaje(data.porcentaje_mes),
             'gastos-mes-anterior': `Mismo trimestre año anterior: ${formatearImporte(data.total_gastos_mes_anterior)}`,
-            'gastos-cantidad-mes': data.cantidad_gastos_mes,
-            'gastos-total-anio': formatearImporte(data.total_gastos_anio),
-            'gastos-pct-anio': formatearPorcentaje(data.porcentaje_anio),
-            'gastos-anio-anterior': `Año anterior: ${formatearImporte(data.total_gastos_anio_anterior)}`,
-            'gastos-media-mensual': formatearImporte(data.media_mensual),
-            'gastos-cantidad-anio': data.cantidad_gastos_anio,
-            'gastos-prevision': formatearImporte(data.prevision_gastos_anio)
+            'gastos-cantidad-mes': data.cantidad_gastos_mes
         };
         
         for (const [id, valor] of Object.entries(elementos)) {

@@ -179,7 +179,7 @@
     };
     </script>
     
-    <script src="/static/estadisticas_facturas.js?v=1788249174" type="module"></script>
+    <script src="/static/estadisticas_facturas.js?v=20261203-cierre" type="module"></script>
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/5.15.4/css/all.min.css?v=1763897790_1052">
     <link rel="stylesheet" href="/static/css/page_header.css">
     <link rel="stylesheet" href="/static/css/styles.css?v=1763897790?v=1763897790_1052">
@@ -820,10 +820,12 @@
                         </div>
                     </div>
                     <div class="stats-row">
-                        <div class="stats-label">Total Previsto Año</div>
-                        <div class="stats-value" id="globalTotalPrevisto">0,00 €</div>
+                        <div class="stats-label" id="globalEtiquetaPrevisto">Previsión de cierre anual</div>
+                        <div class="stats-value" id="globalTotalPrevisto">—</div>
+                        <div class="stats-previous" id="globalMetodoPrevisto"></div>
                         <div class="stats-comparison">
-                            <span class="stats-percentage" id="globalPorcentajePrevistoAnyo">0%</span>
+                            <span class="stats-percentage" id="globalPorcentajePrevistoAnyo"></span>
+                            <span class="stats-previous" id="globalReferenciaPrevisto"></span>
                         </div>
                     </div>
                     <div class="stats-row">
@@ -1016,14 +1018,14 @@
                 
                 <!-- Gastos Año Actual -->
                 <div class="stats-card" id="card-gastos-anio">
-                    <h3>Gastos Año Actual <button class="toggle-card" title="Ocultar"><i class="fas fa-eye-slash"></i></button></h3>
+                    <h3>Gastos del año seleccionado <button class="toggle-card" title="Ocultar"><i class="fas fa-eye-slash"></i></button></h3>
                     <div class="stats-content">
                         <div class="stats-row">
-                            <div class="stats-label">Total Año Actual</div>
+                            <div class="stats-label" id="gastos-etiqueta-acumulado">Gasto acumulado hasta el corte</div>
                             <div class="stats-value importe-negativo" id="gastos-total-anio">0,00 €</div>
                             <div class="stats-comparison">
                                 <span class="stats-percentage" id="gastos-pct-anio">0%</span>
-                                <span class="stats-previous" id="gastos-anio-anterior">Año anterior: 0,00 €</span>
+                                <span class="stats-previous"><span id="gastos-anio-anterior">Año anterior: 0,00 €</span> <span id="gastos-corte-anterior"></span></span>
                             </div>
                         </div>
                         <div class="stats-row">
@@ -1031,14 +1033,15 @@
                             <div class="stats-value importe-negativo" id="gastos-media-mensual">0,00 €</div>
                         </div>
                         <div class="stats-row">
-                            <div class="stats-label">Cantidad Total</div>
+                            <div class="stats-label">Cantidad de gastos del año completo</div>
                             <div class="stats-value" id="gastos-cantidad-anio">0</div>
                         </div>
                         <div class="stats-row">
-                            <div class="stats-label">Gasto Previsto Fin Año</div>
-                            <div class="stats-value importe-negativo" id="gastos-prevision">0,00 €</div>
+                            <div class="stats-label">Gasto al cierre del año</div>
+                            <div class="stats-value importe-negativo" id="gastos-prevision" hidden></div>
+                            <div class="stats-value" id="gastos-prevision-indisponible">No disponible</div>
                             <div class="stats-comparison">
-                                <span class="stats-previous" style="font-size: 0.75rem;">Basado en media mensual</span>
+                                <span class="stats-previous" id="gastos-prevision-metodo" style="font-size: 0.75rem;"></span>
                             </div>
                         </div>
                         <div class="stats-row" style="margin-top: 1rem;">
@@ -1445,7 +1448,7 @@
             
             <!-- Proyecciones -->
             <div style="padding: 0.8rem; border-radius: 8px; border-left: 3px solid #e74c3c;">
-                <h3 style="margin-top: 0; font-size: 0.9rem;"><i class="fas fa-chart-line"></i> Proyección Fin de Año</h3>
+                <h3 style="margin-top: 0; font-size: 0.9rem;"><i class="fas fa-chart-line"></i> Cierre anual: acumulado + resto del año anterior</h3>
                 <div style="display: flex; flex-direction: column; gap: 0.4rem; font-size: 0.8rem;">
                     <div style="display: flex; justify-content: space-between; padding: 0.3rem 0; border-bottom: 1px solid #e0e0e0;">
                         <span>Ventas Proyectadas:</span>
@@ -1531,7 +1534,8 @@ window.cargarDatosGastos = async function() {
         // console.log(`[INLINE] ✅ Año: ${anio}, Mes: ${mes}`);
         
         // Cargar estadísticas generales (usar protocolo y host dinámicos)
-        const urlEstadisticas = `${API_BASE}/api/gastos/estadisticas?anio=${anio}&mes=${parseInt(mes)}&gasto_empresa=${window.getGastoEmpresaParam()}`;
+        const gastoEmpresa = window.getGastoEmpresaParam();
+        const urlEstadisticas = `${API_BASE}/api/gastos/estadisticas?anio=${anio}&mes=${parseInt(mes)}&gasto_empresa=${gastoEmpresa}`;
         // console.log('[INLINE] 📡 Haciendo fetch a:', urlEstadisticas);
         
         const respuesta = await fetch(urlEstadisticas);
@@ -1542,21 +1546,31 @@ window.cargarDatosGastos = async function() {
         }
         
         const datos = await respuesta.json();
+        if (selectorFecha.value !== `${anio}-${mes}` || window.getGastoEmpresaParam() !== gastoEmpresa) return;
         // console.log('[INLINE] ✅ Datos parseados:', JSON.stringify(datos).substring(0, 200));
         
         // Actualizar elementos (gastos siempre en positivo)
+        const fechaCorta = iso => iso?.split('-').reverse().join('/');
+        const hayPrevision = Boolean(datos.fecha_corte) && datos.prevision_gastos_anio != null;
+        const cierreReal = hayPrevision && datos.fecha_corte.endsWith('-12-31');
         const elementos = [
             { id: 'gastos-total-mes', valor: formatearImporte(Math.abs(datos.total_gastos_mes)) },
             { id: 'gastos-pct-mes', valor: formatearPorcentaje(datos.porcentaje_mes) },
             { id: 'gastos-mes-anterior', valor: `Mismo trimestre año anterior: ${formatearImporte(Math.abs(datos.total_gastos_mes_anterior))}` },
             { id: 'gastos-cantidad-mes', valor: datos.cantidad_gastos_mes },
+            { id: 'gastos-etiqueta-acumulado', valor: datos.fecha_corte ? `Gasto acumulado al ${fechaCorta(datos.fecha_corte)}` : 'Gastos del año' },
             { id: 'gastos-total-anio', valor: formatearImporte(Math.abs(datos.total_gastos_anio)) },
-            { id: 'gastos-pct-anio', valor: formatearPorcentaje(datos.porcentaje_anio) },
+            { id: 'gastos-pct-anio', valor: datos.total_gastos_anio_anterior > 0 ? formatearPorcentaje(datos.porcentaje_anio) : '—' },
             { id: 'gastos-anio-anterior', valor: `Año anterior: ${formatearImporte(Math.abs(datos.total_gastos_anio_anterior))}` },
+            { id: 'gastos-corte-anterior', valor: datos.fecha_corte_anterior ? `(al ${fechaCorta(datos.fecha_corte_anterior)})` : '' },
             { id: 'gastos-media-mensual', valor: formatearImporte(Math.abs(datos.media_mensual)) },
             { id: 'gastos-cantidad-anio', valor: datos.cantidad_gastos_anio },
-            { id: 'gastos-prevision', valor: formatearImporte(Math.abs(datos.prevision_gastos_anio)) }
+            { id: 'gastos-prevision', valor: hayPrevision ? formatearImporte(Math.abs(datos.prevision_gastos_anio)) : '' },
+            { id: 'gastos-prevision-metodo', valor: cierreReal ? 'Cierre registrado: gasto real del año.'
+                : 'Previsión: gasto acumulado más el gasto posterior al corte equivalente del año anterior.' }
         ];
+        document.getElementById('gastos-prevision').hidden = !hayPrevision;
+        document.getElementById('gastos-prevision-indisponible').hidden = hayPrevision;
         
         let actualizados = 0;
         elementos.forEach(item => {
@@ -2350,9 +2364,10 @@ async function abrirModalInformeSituacion() {
         document.getElementById('informe-ratio-gastos').textContent = `${data.ratios.ratio_gastos_ventas.toFixed(2)}%`;
         
         // Proyecciones
-        document.getElementById('informe-proy-ventas').textContent = formatearImporte(data.proyecciones.ventas);
-        document.getElementById('informe-proy-gastos').textContent = formatearImporte(data.proyecciones.gastos);
-        document.getElementById('informe-proy-balance').textContent = formatearImporte(data.proyecciones.balance);
+        for (const clave of ['ventas', 'gastos', 'balance']) {
+            const valor = data.proyecciones.fecha_corte ? data.proyecciones[clave] : null;
+            document.getElementById(`informe-proy-${clave}`).textContent = valor == null ? 'No disponible' : formatearImporte(valor);
+        }
         
         // Mostrar modal
         document.getElementById('modal-informe-situacion').style.display = 'flex';
@@ -2836,7 +2851,7 @@ document.addEventListener('DOMContentLoaded', function() {
 </script>
 
 <!-- Módulo de estadísticas de gastos -->
-<script src="/static/estadisticas_gastos.js?v=1763897791" type="module"></script>
+<script src="/static/estadisticas_gastos.js?v=20261203-cierre" type="module"></script>
 
 </body>
 </html>

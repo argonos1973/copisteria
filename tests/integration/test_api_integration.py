@@ -345,6 +345,181 @@ class TestAPISearch:
         assert len(resultados) == 0
 
 
+@pytest.fixture
+def db_prevision(test_db):
+    test_db.executescript('''
+        ALTER TABLE factura ADD COLUMN fechaCobro TEXT;
+        CREATE TABLE tickets (id INTEGER PRIMARY KEY, fecha TEXT, estado TEXT, total REAL);
+        CREATE TABLE proforma (id INTEGER PRIMARY KEY, estado TEXT);
+        CREATE TABLE detalle_proforma (id_proforma INTEGER, fechaDetalle TEXT, total REAL);
+        CREATE TABLE facturas_proveedores (
+            id INTEGER PRIMARY KEY, año INTEGER, fecha_emision TEXT, gasto_empresa INTEGER, total REAL
+        );
+    ''')
+    return test_db
+
+
+@pytest.fixture
+def consultar_prevision(db_prevision):
+    import logging
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    from flask import Flask
+    from format_utils import redondear_importe
+
+    logger = logging.getLogger(__name__)
+    with patch.dict(sys.modules, {
+        'auth_middleware': SimpleNamespace(login_required=lambda vista: vista),
+        'db_utils': SimpleNamespace(get_db_connection=lambda: db_prevision, redondear_importe=redondear_importe),
+        'logger_config': SimpleNamespace(get_logger=lambda nombre: logger, get_estadisticas_logger=lambda: logger),
+    }):
+        for nombre in ('dashboard_routes', 'estadisticas_gastos_routes', 'services', 'services.common_services'):
+            sys.modules.pop(nombre, None)
+        import dashboard_routes
+        import estadisticas_gastos_routes
+
+        app = Flask(__name__, static_folder=None)
+        app.config['TESTING'] = True
+        app.register_blueprint(dashboard_routes.dashboard_bp)
+        app.register_blueprint(estadisticas_gastos_routes.estadisticas_gastos_bp)
+        cliente = app.test_client()
+
+        def consultar(ruta, anio, mes, hoy='2025-12-03', **filtros):
+            class FechaFija(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return cls.fromisoformat(hoy).replace(tzinfo=tz)
+
+            with (
+                patch.object(dashboard_routes, 'datetime', FechaFija),
+                patch.object(estadisticas_gastos_routes, 'datetime', FechaFija),
+            ):
+                respuesta = cliente.get(ruta, query_string={'anio': anio, 'mes': mes, **filtros})
+            assert respuesta.status_code == 200, respuesta.get_data(as_text=True)
+            return respuesta.get_json()
+
+        yield consultar
+
+
+@pytest.fixture
+def ventas_prevision(db_prevision):
+    db_prevision.executemany('INSERT INTO tickets (fecha, estado, total) VALUES (?, ?, ?)', [
+        ('2024-01-15', 'C', 0),
+        ('2024-02-29', 'C', 48_000),
+        ('2024-11-25', 'C', 6_649.36),
+        ('2025-01-10', 'C', 40_000),
+        ('2025-02-28', 'C', 10_000),
+        ('2025-11-25', 'C', 4_205.84),
+        ('2025-12-02', 'C', 546.85),
+        ('2025-12-02', 'P', 2_000),
+        ('2025-12-04', 'C', 17),
+        ('2026-01-02', 'C', 23),
+    ])
+    db_prevision.executemany('INSERT INTO factura (fecha, fechaCobro, estado, total) VALUES (?, ?, ?, ?)', [
+        ('2024-11-20', '2024-12-03', 'C', 1_068.46),
+        ('2024-11-30', '2024-12-31', 'C', 5_910.36),
+        ('2024-12-05', None, 'P', 700),
+        ('2024-12-19', '2025-12-03', 'C', 794.16),
+        ('2025-12-01', '2025-12-04', 'C', 31),
+        ('2025-12-02', None, 'P', 101),
+        ('2025-12-02', '2025-12-02', 'V', 113),
+    ])
+    db_prevision.execute("INSERT INTO proforma (id, estado) VALUES (1, 'A')")
+    db_prevision.execute("INSERT INTO detalle_proforma (id_proforma, fechaDetalle, total) VALUES (1, '2025-12-03', 300)")
+
+
+def _comprobar_prevision(valor, esperado):
+    if esperado is None:
+        assert valor is None
+    else:
+        assert type(valor) in (int, float)
+        assert valor == pytest.approx(esperado, rel=0, abs=1e-7)
+
+
+@pytest.mark.usefixtures('ventas_prevision')
+class TestPrevisionVentas:
+    @pytest.mark.parametrize('anio, mes, acumulado, total_mes, prevision', [
+        pytest.param(2025, 12, 55_546.85, 1_341.01, 61_457.21, id='cobros-al-3-de-diciembre'),
+        pytest.param(2025, 2, 50_000, 10_000, 63_628.18, id='mes-cerrado-comparable-bisiesto'),
+        pytest.param(2025, 1, 40_000, 40_000, 101_628.18, id='acumulado-anterior-cero'),
+        pytest.param(2024, 12, 61_628.18, 6_978.82, 61_628.18, id='anio-cerrado-sin-historial'),
+        pytest.param(2024, 2, 48_000, 48_000, None, id='febrero-bisiesto-sin-historial'),
+    ])
+    def test_acumulado_mes_y_prevision(self, consultar_prevision, anio, mes, acumulado, total_mes, prevision):
+        globales = consultar_prevision('/api/ventas/media_por_documento', anio, mes)['global']
+        assert globales['actual']['total'] == acumulado
+        assert globales['actual']['mes_actual']['total'] == total_mes
+        _comprobar_prevision(globales['prevision_anual'], prevision)
+
+    def test_comparaciones_con_importes_del_panel(self, consultar_prevision):
+        datos = consultar_prevision('/api/ventas/media_por_documento', 2025, 12)['global']
+        assert datos['anio_anterior_hasta_fecha']['total'] == 55_717.82
+        assert datos['mismo_mes_hasta_dia']['total'] == 1_068.46
+        assert datos['porcentaje_diferencia_mes_hasta_dia'] == 25.51
+        assert round(100 * (datos['prevision_anual'] / datos['anterior']['total'] - 1), 1) == -0.3
+
+    def test_historial_con_importe_cero(self, db_prevision, consultar_prevision):
+        db_prevision.execute("INSERT INTO tickets (fecha, estado, total) VALUES ('2023-02-28', 'C', 0)")
+        globales = consultar_prevision('/api/ventas/media_por_documento', 2024, 2)['global']
+        _comprobar_prevision(globales['prevision_anual'], 48_000)
+
+    @pytest.mark.parametrize('anio, mes, hoy', [(2025, 12, '2025-11-03'), (2026, 1, '2025-12-03')])
+    def test_seleccion_futura_con_historial(self, consultar_prevision, anio, mes, hoy):
+        globales = consultar_prevision('/api/ventas/media_por_documento', anio, mes, hoy)['global']
+        assert globales['prevision_anual'] is None
+
+
+@pytest.mark.parametrize('anio, mes, filtro, prevision', [
+    pytest.param(2025, 12, '1', 61_457.21, id='gastos-al-3-de-diciembre'),
+    pytest.param(2025, 12, 'todos', 62_457.21, id='todos-los-gastos'),
+    pytest.param(2024, 12, '1', 61_628.18, id='anio-cerrado-sin-historial'),
+    pytest.param(2024, 11, '1', None, id='sin-historial'),
+    pytest.param(2026, 1, '1', None, id='periodo-futuro'),
+])
+def test_prevision_gastos_anio(db_prevision, consultar_prevision, anio, mes, filtro, prevision):
+    db_prevision.executemany('''
+        INSERT INTO facturas_proveedores (año, fecha_emision, gasto_empresa, total) VALUES (?, ?, ?, ?)
+    ''', [
+        (2024, '2024-01-12', 1, 55_000),
+        (2024, '2024-12-03', 1, 717.82),
+        (2024, '2024-12-31', 1, 5_910.36),
+        (2025, '2025-09-18', 1, 55_000),
+        (2025, '2025-12-03', 1, 546.85),
+        (2025, '2025-12-04', 1, 800),
+        (2024, '2024-12-04', 0, 900),
+        (2025, '2025-12-03', 0, 100),
+        (2026, '2026-01-02', 1, 12),
+    ])
+    datos = consultar_prevision('/api/gastos/estadisticas', anio, mes, gasto_empresa=filtro)
+    _comprobar_prevision(datos['prevision_gastos_anio'], prevision)
+
+
+@pytest.mark.usefixtures('ventas_prevision')
+@pytest.mark.parametrize('mes, esperado', [(12, 61_457.21), (2, 63_628.18)])
+def test_previsiones_informe_coinciden_con_tarjetas(db_prevision, consultar_prevision, mes, esperado):
+    db_prevision.executescript('''
+        CREATE TABLE proveedores (id INTEGER PRIMARY KEY, nombre TEXT);
+        ALTER TABLE facturas_proveedores ADD COLUMN proveedor_id INTEGER;
+        ALTER TABLE facturas_proveedores ADD COLUMN concepto TEXT;
+    ''')
+    def informe():
+        return consultar_prevision('/api/informe-situacion', 2025, mes)['proyecciones']
+
+    sin_gastos = informe()
+    assert sin_gastos['ventas'] == esperado
+    assert sin_gastos['gastos'] is None and sin_gastos['balance'] is None
+    db_prevision.executemany('INSERT INTO facturas_proveedores (año, fecha_emision, gasto_empresa, total) VALUES (?, ?, 1, ?)', [
+        (2024, '2024-04-01', 10), (2024, '2024-12-04', 20), (2025, '2025-02-15', 50), (2025, '2025-12-04', 800),
+    ])
+    ventas = consultar_prevision('/api/ventas/media_por_documento', 2025, mes)['global']['prevision_anual']
+    gastos = consultar_prevision('/api/gastos/estadisticas', 2025, mes)['prevision_gastos_anio']
+    con_gastos = informe()
+    assert con_gastos['ventas'] == ventas == esperado
+    assert con_gastos['gastos'] == gastos == (70 if mes == 12 else 80)
+    assert con_gastos['balance'] == pytest.approx(ventas - gastos)
+
+
 # Ejecutar tests si se ejecuta directamente
 if __name__ == '__main__':
     pytest.main([__file__, '-v'])

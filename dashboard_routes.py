@@ -5,6 +5,7 @@ from datetime import datetime
 from flask import Blueprint, jsonify, request
 
 from db_utils import get_db_connection, redondear_importe
+from services.common_services import cortes_prevision_anual, prevision_cierre_anual
 from logger_config import get_logger
 from auth_middleware import login_required
 
@@ -240,7 +241,8 @@ def get_facturas_data_mes_cobradas(year, month):
 def get_tickets_data_anio_hasta_fecha(year, month, day):
     """Tickets del año indicado hasta la fecha indicada (mes/día inclusive)"""
     query = '''
-        SELECT COUNT(*) as num_documentos, 
+        SELECT COUNT(*) as num_documentos,
+               COALESCE(AVG(CASE WHEN CAST(strftime('%w', fecha) AS INTEGER) NOT IN (0, 6) THEN total END), 0) as media,
                COALESCE(SUM(total), 0) as total
         FROM tickets 
         WHERE estado = 'C' AND strftime('%Y', fecha) = ?
@@ -660,15 +662,18 @@ def media_ventas_por_documento():
     # Período comparativo: mismo mes del año anterior
     año_anterior = año_actual - 1
     mes_selector = mes_actual
+    if not 1 <= mes_actual <= 12 or not 2 <= año_actual <= 9999:
+        return jsonify({'error': 'Año o mes no válido'}), 400
+    corte, corte_anterior = cortes_prevision_anual(año_actual, mes_actual, ahora.date())
 
     # Obtener datos actuales (proformas solo para su sección)
-    tickets_actual = get_tickets_data(año_actual)
-    facturas_actual = get_facturas_data_cobradas(año_actual)
+    tickets_actual = get_tickets_data_anio_hasta_fecha(año_actual, mes_actual, corte.day)
+    facturas_actual = get_facturas_data_anio_hasta_fecha_cobradas(año_actual, mes_actual, corte.day)
     proformas_actual = get_proformas_data(año_actual)
 
     # Obtener datos del mes actual (sin proformas)
-    tickets_mes_actual = get_tickets_data_mes(año_actual, mes_actual)
-    facturas_mes_actual = get_facturas_data_mes_cobradas(año_actual, mes_actual)
+    tickets_mes_actual = get_tickets_data_mes_hasta_dia(año_actual, mes_actual, corte.day)
+    facturas_mes_actual = get_facturas_data_mes_hasta_dia_cobradas(año_actual, mes_actual, corte.day)
     proformas_mes_actual = get_proformas_data_mes(año_actual, mes_actual)
     
     # Obtener datos del período comparativo (selector)
@@ -677,7 +682,7 @@ def media_ventas_por_documento():
     proformas_mes_anterior = get_proformas_data_mes(año_anterior, mes_selector)
 
     # Mismo mes año anterior HASTA el día actual (comparación justa)
-    dia_actual = ahora.day
+    dia_actual = corte_anterior.day
     tickets_mes_anterior_hasta_dia = get_tickets_data_mes_hasta_dia(año_anterior, mes_selector, dia_actual)
     facturas_mes_anterior_hasta_dia = get_facturas_data_mes_hasta_dia_cobradas(año_anterior, mes_selector, dia_actual)
     facturas_mes_anterior_hasta_dia_emitidas_cobradas = get_facturas_data_mes_hasta_dia_emitidas_cobradas(año_anterior, mes_selector, dia_actual)
@@ -693,7 +698,7 @@ def media_ventas_por_documento():
     global_mes_anterior_total = tickets_mes_anterior['total'] + facturas_mes_anterior['total']
 
     # Facturas emitidas y cobradas en el mes (para visualización diferenciada)
-    facturas_mes_actual_emitidas_cobradas = get_facturas_data_mes_emitidas_cobradas(año_actual, mes_actual)
+    facturas_mes_actual_emitidas_cobradas = get_facturas_data_mes_hasta_dia_emitidas_cobradas(año_actual, mes_actual, corte.day)
     facturas_mes_anterior_emitidas_cobradas = get_facturas_data_mes_emitidas_cobradas(año_anterior, mes_selector)
 
     # Obtener datos anteriores (proformas solo para su sección)
@@ -920,6 +925,11 @@ def media_ventas_por_documento():
             )
         },
         'global': {
+            'fecha_corte': corte.isoformat(),
+            'prevision_anual': prevision_cierre_anual(
+                global_actual_total, global_anterior_total, global_anio_anterior_hasta_fecha_total,
+                tickets_anterior['num_documentos'] + facturas_anterior['num_documentos'], corte, ahora.date()
+            ),
             'actual': {
                 'total': redondear_importe(global_actual_total),
                 'media': redondear_importe(global_media),

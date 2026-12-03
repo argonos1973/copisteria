@@ -2,8 +2,10 @@
 Servicios comunes y utilidades para la aplicación
 """
 
+from calendar import monthrange
 from decimal import Decimal
-from datetime import datetime
+from datetime import date, datetime
+from format_utils import redondear_importe
 from logger_config import get_logger
 from db_utils import get_db_connection
 
@@ -15,6 +17,25 @@ def _to_decimal(val, default='0'):
         return Decimal(str(val).replace(',', '.'))
     except Exception:
         return Decimal(default)
+
+
+def cortes_prevision_anual(anio, mes, hoy):
+    fin_mes = date(anio, mes, monthrange(anio, mes)[1])
+    corte = hoy if (anio, mes) == (hoy.year, hoy.month) else fin_mes
+    dias_anterior = monthrange(anio - 1, mes)[1]
+    dia_anterior = dias_anterior if corte == fin_mes else min(corte.day, dias_anterior)
+    return corte, date(anio - 1, mes, dia_anterior)
+
+
+def prevision_cierre_anual(acumulado, total_anterior, acumulado_anterior, cantidad_anterior, corte, hoy):
+    if corte > hoy:
+        return None
+    if (corte.month, corte.day) == (12, 31):
+        return redondear_importe(acumulado)
+    if not cantidad_anterior:
+        return None
+    resto = redondear_importe(total_anterior) - redondear_importe(acumulado_anterior)
+    return redondear_importe(redondear_importe(acumulado) + resto)
 
 
 def format_date(date_value):

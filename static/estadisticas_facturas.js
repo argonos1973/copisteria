@@ -1,5 +1,4 @@
 import { formatearFecha, formatearImporte, fetchConManejadorErrores, parsearImporte, buildApiUrl } from './scripts_utils.js?v=ALINEAR_AÑOS';
-import { IP_SERVER, PORT, IS_PROD } from './constantes.js';
 
 // ==============================
 // ESTADISTICAS FACTURAS - COMPLETO
@@ -428,7 +427,12 @@ document.addEventListener('DOMContentLoaded', async () => {
   
   function formatearPorcentaje(valor) {
     const v = parseFloat(valor) || 0;
-    return `${v >= 0 ? '+' : ''}${v.toFixed(1)}%`;
+    return `${v >= 0 ? '+' : ''}${v.toFixed(1).replace('.', ',')}%`;
+  }
+
+  function variacionImportes(actual, anterior) {
+    return Number.isFinite(actual) && Number.isFinite(anterior) && anterior > 0
+      ? (actual - anterior) * 100 / anterior : null;
   }
   
   function actualizarPorcentaje(id, val) {
@@ -500,21 +504,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         console.error('[estadisticas] Error en carga paralela inicial:', e);
     }
 
-    if (!datos) {
-      console.warn('[estadisticas] Fallback: media_por_documento falló, voy a construir datos desde total_mes');
+    // Un período con cero cobros sigue siendo válido.
+    if (!datos?.tickets?.actual || !datos?.facturas?.actual || !datos?.global?.actual) {
+      console.warn('[estadisticas] Fallback: media_por_documento no disponible');
       // Pasamos los totales ya cargados
       datos = await construirDatosDesdeTotales(mes, anio, totalesActual, totalesAnterior);
-    }
-    // Si por cualquier motivo vino todo a 0, intentar reconstruir desde totales
-    try {
-      const totAct = (parsearImporte(datos?.tickets?.actual?.total) || 0) + (parsearImporte(datos?.facturas?.actual?.total) || 0);
-      const esProd = IS_PROD;
-      if (!esProd && (!datos || totAct === 0)) {
-        console.warn('[estadisticas] Fallback 2: datos en 0, reconstruyendo desde total_mes');
-        datos = await construirDatosDesdeTotales(mes, anio, totalesActual, totalesAnterior);
-      }
-    } catch (e) {
-      console.warn('[estadisticas] Error evaluando fallback:', e);
     }
 
     // Simular que el mes seleccionado es el "mes actual" (aplicar SIEMPRE)
@@ -677,6 +671,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Completar cantidades del mes con la serie total_mes para garantizar media mensual correcta
     // Pasamos totalesActual para evitar fetch redundante
     await completarCantidadesMesDesdeTotales(mes, anio, datos, totalesActual);
+    if (ultimoMes !== mes || ultimoAnio !== anio) return;
     const global = datos.global;
     // cachear para cálculos globales de cantidad vs año pasado
     ultimoDatos = datos;
@@ -761,9 +756,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     const fCntP = sumHasta(totPrev.facturas, 'cantidad');
 
     // Global: usar los datos del backend (solo facturas cobradas), no recalcular con facturas C+P+V
-    const gTot = totAct.global ? Object.values(totAct.global).reduce((s, v) => s + (v.total || 0), 0) : tTot;
-    const gTotP = totPrev.global ? Object.values(totPrev.global).reduce((s, v) => s + (v.total || 0), 0) : tTotP;
-
     const pct = (a, p) => p > 0 ? ((a - p) / p) * 100 : 0;
 
     let datos = {
@@ -779,12 +771,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         porcentaje_diferencia: pct(fTot, fTotP),
         porcentaje_diferencia_mes: pct(fMesT, valMes(totPrev.facturas,'total'))
       },
-      global: {
-        actual: { total: gTot, cantidad: gCnt, media: gCnt>0? gTot/gCnt:0, mes_actual: { total: tMesT+fMesT, cantidad: tMesC+fMesC } },
-        anterior: { total: gTotP, cantidad: gCntP, media: gCntP>0? gTotP/gCntP:0, mismo_mes: { total: valMes(totPrev.tickets,'total')+valMes(totPrev.facturas,'total'), cantidad: valMes(totPrev.tickets,'cantidad')+valMes(totPrev.facturas,'cantidad') } },
-        porcentaje_diferencia: pct(gTot, gTotP),
-        porcentaje_diferencia_mes: pct(tMesT+fMesT, valMes(totPrev.tickets,'total')+valMes(totPrev.facturas,'total'))
-      }
+      global: null
     };
     // medias mensuales las ajustamos más adelante con ajustarMediaMensual()
     try {
@@ -815,16 +802,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       aplicarCant(datos.tickets, md.tickets);
       aplicarCant(datos.facturas, md.facturas);
       // Global: NO recalcular con facturas C+P+V, el backend ya envía el global con solo cobradas
-      // Solo completar cantidades si el backend no las envió
-      if (!datos.global.actual.cantidad || datos.global.actual.cantidad === 0) {
-        datos.global.actual.cantidad = parsearImporte(datos.tickets.actual.cantidad) || 0;
-      }
-      if (!datos.global.anterior.cantidad || datos.global.anterior.cantidad === 0) {
-        datos.global.anterior.cantidad = parsearImporte(datos.tickets.anterior.cantidad) || 0;
-      }
-      datos.global.actual.media = (datos.global.actual.cantidad > 0) ? (parsearImporte(datos.global.actual.total) / datos.global.actual.cantidad) : datos.global.actual.media;
-      datos.global.anterior.media = (datos.global.anterior.cantidad > 0) ? (parsearImporte(datos.global.anterior.total) / datos.global.anterior.cantidad) : datos.global.anterior.media;
-      // Global: NO sobrescribir cantidades del mes con facturas C+P+V, el backend ya lo calcula con solo cobradas
+      datos.global = md.global ?? null;
     } catch (e) {
       console.warn('[estadisticas] No se pudieron completar cantidades desde media_por_documento:', e);
     }
@@ -882,15 +860,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
       datos.facturas.actual.mes_actual.total = fMesTot;
 
-      // Global del mes seleccionado: usar el global del backend (solo facturas cobradas)
-      datos.global = datos.global || { actual: {} };
-      datos.global.actual = datos.global.actual || {};
-      const gMesTotBackend = getTotalMes(totales?.global);
-      const gMesCantBackend = getCantidadMes(totales?.global);
-      datos.global.actual.mes_actual = {
-        total: gMesTotBackend || ((tMesTot || 0) + (fMesTot || 0)),
-        cantidad: gMesCantBackend || ((parsearImporte(datos.tickets.actual.mes_actual.cantidad)||0) + (parsearImporte(datos.facturas.actual.mes_actual.cantidad)||0))
-      };
+      // Global del mes seleccionado: se conserva el total cobrado de media_por_documento, incluso si es cero.
     } catch (e) {
       console.debug('[estadisticas] No se pudo completar cantidades del mes desde total_mes:', e);
     }
@@ -1025,7 +995,14 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
   
   function actualizarGlobal(global) {
-    if (!global) return;
+    if (!global) {
+      const card = document.getElementById('card-global');
+      card?.querySelectorAll('.stats-value').forEach(el => { el.textContent = '—'; });
+      card?.querySelectorAll('.stats-percentage, .stats-previous').forEach(el => { el.textContent = ''; });
+      safeSet('globalEtiquetaPrevisto', 'Previsión de cierre anual');
+      safeSet('globalMetodoPrevisto', 'No se han podido cargar los cobros del período');
+      return;
+    }
     console.debug('[stats] global antes de pintar', {
       total: global?.actual?.total,
       cantidad: global?.actual?.cantidad,
@@ -1071,9 +1048,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
     document.getElementById('globalCantidad').textContent = global.actual.cantidad;
     // Año anterior hasta la misma fecha (global YTD)
-    const globalAnioHastaFechaTotal = global.anio_anterior_hasta_fecha?.total ?? 0;
-    safeSet('globalAnterior', `Año anterior (hasta fecha): ${formatearImporte(globalAnioHastaFechaTotal)}`);
-    actualizarPorcentaje('globalPorcentaje', global.porcentaje_diferencia);
+    const globalAnioHastaFechaTotal = global.anio_anterior_hasta_fecha?.total;
+    safeSet('globalAnterior', `Año anterior (hasta fecha): ${formatearImporte(globalAnioHastaFechaTotal, true)}`);
+    actualizarPorcentaje('globalPorcentaje', variacionImportes(global.actual.total, globalAnioHastaFechaTotal));
     safeSet('globalAnioAnteriorHastaFecha', `Año anterior (total): ${formatearImporte(global.anterior.total)}`);
     actualizarPorcentaje('globalPorcentajeAnioHastaFecha', null);
     
@@ -1081,64 +1058,36 @@ document.addEventListener('DOMContentLoaded', async () => {
     const totalTrimestreGlobal = global.actual?.trimestre?.total ?? 0;
     const trimestreAnteriorGlobal = global.anterior?.mismo_trimestre?.total ?? 0;
     safeSetAmount('globalTotalTrimestre', formatearImporte(totalTrimestreGlobal), totalTrimestreGlobal);
-    safeSet('globalTrimestreAnterior', `Mismo trimestre año anterior: ${formatearImporte(trimestreAnteriorGlobal)}`);
-    actualizarPorcentaje('globalPorcentajeTrimestre', global.porcentaje_diferencia_trimestre);
+    safeSet('globalTrimestreAnterior', `Trimestre completo del año anterior: ${formatearImporte(trimestreAnteriorGlobal)}`);
+    actualizarPorcentaje('globalPorcentajeTrimestre', variacionImportes(totalTrimestreGlobal, trimestreAnteriorGlobal));
   
-    const mediaMensual = parsearImporte(global.actual.media_mensual);
-    // Usar siempre el mes seleccionado para que el cálculo de previsto sea coherente con el periodo mostrado
-    const { mes: mesSel, anio: anioSel } = getFechaSeleccionada();
-    const mesActual = parseInt(mesSel, 10);
-    const anioActual = parseInt(anioSel, 10);
-    const acumulado = parsearImporte(global.actual.total);
-
-    const now = new Date();
-    const esPeriodoActual = (anioActual === now.getFullYear()) && (mesActual === (now.getMonth() + 1));
-
-    let previsto = acumulado + (mediaMensual * (12 - mesActual));
-    // Si estamos en diciembre (mes actual) el acumulado suele ser parcial: estimar el cierre de diciembre.
-    // - Proyección por ritmo diario del propio diciembre (si aún no ha terminado el mes)
-    // - Y como mínimo, la media de enero-noviembre
-    if (esPeriodoActual && mesActual === 12) {
-      const totalMes = parsearImporte(global.actual.mes_actual?.total || 0) || 0;
-      const acumSinMes = (parsearImporte(acumulado) || 0) - totalMes;
-      const mediaHasta11 = acumSinMes > 0 ? (acumSinMes / 11) : 0;
-
-      const diaMes = Math.max(1, now.getDate());
-      const diasMes = new Date(anioActual, 12, 0).getDate();
-      let proyeccionDiciembre = totalMes;
-      if (diaMes < diasMes && totalMes > 0) {
-        proyeccionDiciembre = totalMes * (diasMes / diaMes);
-      }
-      if (mediaHasta11 > 0) {
-        proyeccionDiciembre = Math.max(proyeccionDiciembre, mediaHasta11);
-      }
-      previsto = acumSinMes + proyeccionDiciembre;
-    }
-    safeSetAmount('globalTotalPrevisto', formatearImporte(previsto), previsto);
-  
-    // Evitar división por cero que causa NaN
-    let p = 0;
-    if (previsto > 0) {
-        p = (acumulado / previsto) * 100;
-    } else if (acumulado > 0) {
-        p = 100; // Si hay acumulado pero no previsto, mostrar 100%
-    }
-    const diff = p >= 100 ? p - 100 : 100 - p;
-    const porcentajeElem = document.getElementById('globalPorcentajePrevistoAnyo');
-    if (porcentajeElem) {
-        porcentajeElem.textContent = `${p >= 100 ? '+' : '-'}${diff.toFixed(1)}%`;
-        porcentajeElem.className = 'stats-percentage ' + (p >= 100 ? 'positive' : 'negative');
-    }
+    // La API calcula el cierre con el mismo corte que los cobros mostrados.
+    const previsto = global.prevision_anual ?? null;
+    const cerrado = previsto !== null && global.fecha_corte?.endsWith('-12-31');
+    safeSet('globalEtiquetaPrevisto', cerrado ? 'Cierre anual registrado' : 'Previsión de cierre anual');
+    safeSetAmount('globalTotalPrevisto', formatearImporte(previsto, true), previsto);
+    // La estimación conserva la estacionalidad del año anterior.
+    // - Para el período abierto se muestra el importe pendiente estimado.
+    // - Para un año cerrado no queda nada que proyectar.
+    const detalle = previsto === null ? 'Sin previsión para este período' : cerrado ? ''
+      : `Acumulado + resto del año anterior (${formatearImporte(previsto - global.actual.total)})`;
+    safeSet('globalMetodoPrevisto', detalle);
+    // Comparar cierres anuales, sin porcentaje cuando no hay base comparable.
+    const variacionCierre = variacionImportes(previsto, global.anterior.total);
+    actualizarPorcentaje('globalPorcentajePrevistoAnyo', variacionCierre);
+    safeSet('globalReferenciaPrevisto', variacionCierre === null ? '' : 'Frente al cierre del año anterior');
   
     // Mostrar SIEMPRE los valores del mes, aunque la cantidad sea 0
-    safeSetAmount('globalTotalMes', formatearImporte(global.actual.mes_actual?.total || 0), global.actual.mes_actual?.total || 0);
-    document.getElementById('globalMesAnterior').textContent = `Mismo mes año anterior: ${formatearImporte(global.anterior.mismo_mes?.total || 0)}`;
-    actualizarPorcentaje('globalPorcentajeMes', global.porcentaje_diferencia_mes);
+    const mesCobrado = global.actual.mes_actual?.total;
+    const mesCompletoAnterior = global.anterior.mismo_mes?.total;
+    safeSetAmount('globalTotalMes', formatearImporte(mesCobrado, true), mesCobrado);
+    safeSet('globalMesAnterior', `Mes completo del año anterior: ${formatearImporte(mesCompletoAnterior, true)}`);
+    actualizarPorcentaje('globalPorcentajeMes', variacionImportes(mesCobrado, mesCompletoAnterior));
     // Mismo mes año anterior hasta el día actual (global)
-    const globalHastaDiaTotal = global.mismo_mes_hasta_dia?.total ?? 0;
-    const globalHastaDiaDia = global.mismo_mes_hasta_dia?.dia ?? '';
-    safeSet('globalMesAnteriorHastaDia', `Mismo mes año anterior (hasta día ${globalHastaDiaDia}): ${formatearImporte(globalHastaDiaTotal)}`);
-    actualizarPorcentaje('globalPorcentajeMesHastaDia', global.porcentaje_diferencia_mes_hasta_dia);
+    const globalHastaDiaTotal = global.mismo_mes_hasta_dia?.total;
+    const dia = global.mismo_mes_hasta_dia?.dia;
+    safeSet('globalMesAnteriorHastaDia', dia ? `Mismo mes año anterior (hasta día ${dia}): ${formatearImporte(globalHastaDiaTotal, true)}` : 'Sin desglose diario comparable');
+    actualizarPorcentaje('globalPorcentajeMesHastaDia', variacionImportes(mesCobrado, globalHastaDiaTotal));
     actualizarPorcentajeFaltaMediaMensual(
       'globalFaltaMediaMensual',
       'globalPorcentajeFalta',
